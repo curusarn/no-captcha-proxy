@@ -44,22 +44,33 @@ WATCH = {"click": True, "click_at": True, "press_key": True, "fill_form": True,
 # When Google distrusts the IP it chains new challenges forever; 20 rounds did no better than 10 (2026-11-05).
 MAX_ROUNDS = int(os.environ.get("CAPTCHA_MAX_ROUNDS", "10"))
 
-CHECK_JS = r"""async () => {
+CHECK_JS = r"""() => {
   const vis = f => { const r = f.getBoundingClientRect();
     return r.width > 40 && r.height > 40 &&
       f.checkVisibility({opacityProperty: true, visibilityProperty: true}); };
   const q = s => [...document.querySelectorAll(s)];
-  const state = () => ({
+  return {
     url: location.href,
     challenge: q('iframe[src*="/recaptcha/api2/bframe"], iframe[src*="/recaptcha/enterprise/bframe"], iframe[src*="hcaptcha.com"][src*="frame=challenge"]').some(vis),
     checkbox: q('iframe[src*="/recaptcha/api2/anchor"]:not([src*="size=invisible"]), iframe[src*="/recaptcha/enterprise/anchor"]:not([src*="size=invisible"]), iframe[src*="hcaptcha.com"][src*="frame=checkbox"], iframe[src*="challenges.cloudflare.com"]').some(vis),
     present: q('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"]').length > 0,
-  });
-  let s = state();
-  for (let i = 0; __WAIT__ && s.present && !s.challenge && i < 6; i++) {
-    await new Promise(r => setTimeout(r, 400)); s = state(); }
-  return s;
+    frames: q('iframe').some(vis),
+  };
 }"""
+# The same three kinds, told by a frame's URL, for CAPTCHA frames nested in other frames (Stripe:
+# page > js.stripe.com hcaptcha-inner > b.stripecdn.com HCaptcha.html > hcaptcha.com frame=challenge),
+# which the page's own document can't look into.
+CHALLENGE_URL = re.compile(r"/recaptcha/(api2|enterprise)/bframe|hcaptcha\.com/.*frame=challenge")
+CHECKBOX_URL = re.compile(r"/recaptcha/(api2|enterprise)/anchor(?!.*size=invisible)|hcaptcha\.com/.*frame=checkbox"
+                          r"|challenges\.cloudflare\.com")
+CAPTCHA_URL = re.compile(r"recaptcha|hcaptcha|challenges\.cloudflare\.com")
+# Runs in the frame that holds the iframes passed in (evaluate_script with uids): is each one shown?
+VIS_JS = r"""(...els) => ({vis: els.map(f => { const r = f.getBoundingClientRect();
+  return r.width > 40 && r.height > 40 &&
+    f.checkVisibility({opacityProperty: true, visibilityProperty: true}); })})"""
+# How long to wait for a CAPTCHA that is on the page but not shown yet (an invisible reCAPTCHA
+# pops its challenge a moment after a submit click; Stripe's hCaptcha after Pay).
+LATE_WAIT = 2.4
 
 
 # reCAPTCHA's own verdict: a token once Google accepted, "" while not, null
@@ -120,11 +131,70 @@ class Proxy:
                          if c.get("type") == "text")
 
     async def state(self, page, wait):
-        r = await self.call("evaluate_script",
-                            {"pageId": page, "function": CHECK_JS.replace("__WAIT__", "true" if wait else "false")})
-        m = re.search(r"```json\s*(\{.*?\})\s*```", self.text(r), re.S) or \
-            re.search(r"(\{\"url\".*\})", self.text(r), re.S)
-        return json.loads(m.group(1)) if m else None
+        """What CAPTCHA the page shows: {url, challenge, checkbox, present}, looking into nested
+        frames too. wait: give one that is present but not shown yet a moment to show."""
+        deadline = time.monotonic() + (LATE_WAIT if wait else 0)
+        while True:
+            st = await self.js(page, CHECK_JS)
+            if "url" not in st:
+                return None
+            shown = st["challenge"] or (st["checkbox"] and (page, st["url"]) not in self.checkbox_done)
+            if not shown and st.get("frames"):
+                nested = await self.nested_state(page)
+                if nested:
+                    st["nested"] = True
+                    for k in ("challenge", "checkbox", "present"):
+                        st[k] = st[k] or nested[k]
+                    shown = st["challenge"] or (st["checkbox"] and (page, st["url"]) not in self.checkbox_done)
+            if shown or not st["present"] or time.monotonic() >= deadline:
+                return st
+            await asyncio.sleep(0.4)
+
+    async def nested_state(self, page):
+        """CAPTCHA frames inside other frames, found in the page's accessibility snapshot (which
+        walks every frame, cross-origin ones too). A frame counts as shown when its iframe and every
+        iframe around it is shown, each checked in its own frame. None when there is no such frame."""
+        snap = self.text(await self.call("take_snapshot", {"pageId": page}))
+        stack, frames = [], []      # stack: (depth, uid, role, frame-host uid); frames: (url, [iframe uids])
+        for line in snap.splitlines():
+            m = re.match(r"( *)uid=(\S+) (\S+)", line)
+            if not m:
+                continue
+            depth = len(m.group(1))
+            while stack and stack[-1][0] >= depth:
+                stack.pop()
+            uid, role = m.group(2), m.group(3)
+            # The frame a node lives in is told by the nearest RootWebArea above it.
+            host = next((s[1] for s in reversed(stack) if s[2] == "RootWebArea"), None)
+            if role == "RootWebArea" and stack and stack[-1][2] == "Iframe":
+                url = (re.search(r' url="([^"]*)"', line) or [None, ""])[1]
+                chain = [(s[1], s[3]) for s in stack if s[2] == "Iframe"]
+                if CAPTCHA_URL.search(url) and len(chain) > 1:   # a top-level one CHECK_JS sees
+                    frames.append((url, chain))
+            stack.append((depth, uid, role, host))
+        if not frames:
+            return None
+        # One evaluate per frame that holds iframes on these chains.
+        by_host = {}
+        for _, chain in frames:
+            for uid, host in chain:
+                by_host.setdefault(host, set()).add(uid)
+        vis = {}
+        for host, uids in by_host.items():
+            uids = sorted(uids)
+            r = await self.call("evaluate_script", {"pageId": page, "function": VIS_JS, "args": uids})
+            m = re.search(r"(\{.*\})", self.text(r), re.S)
+            try:
+                shown = json.loads(m.group(1))["vis"] if m and not r.get("isError") else []
+            except Exception:
+                shown = []
+            vis.update(zip(uids, shown))
+        out = {"challenge": False, "checkbox": False, "present": True}
+        for url, chain in frames:
+            if all(vis.get(uid) for uid, _ in chain):
+                out["challenge"] |= bool(CHALLENGE_URL.search(url))
+                out["checkbox"] |= bool(CHECKBOX_URL.search(url))
+        return out
 
     async def js(self, page, fn):
         r = await self.call("evaluate_script", {"pageId": page, "function": fn})
@@ -200,6 +270,9 @@ class Proxy:
                 await self.js(page, REOPEN_JS)
                 await asyncio.sleep(1.5)
                 continue
+            if d["then"] == "done":
+                # The model sees no CAPTCHA left (a ticked hCaptcha checkbox stays on the page).
+                self.checkbox_done.add((page, st.get("url")))
             if not st.get("checkbox") or (page, st.get("url")) in self.checkbox_done:
                 log("gone (no reCAPTCHA API to confirm)", page, rnd)
                 return (f"[captcha-proxy] A CAPTCHA appeared and is gone after {rnd} "

@@ -36,7 +36,7 @@ Don't stress your Claude with CAPTCHAs. no-captcha-proxy sends every CAPTCHA you
 
 ## How it works
 
-A stdio MCP proxy in front of [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp). After each click, key press or page load it looks for a visible reCAPTCHA or hCaptcha challenge, or an unticked "I'm not a robot" checkbox. When it finds one, it screenshots it, asks the model which tiles to click, clicks them and presses VERIFY, repeating until the CAPTCHA passes. Only then does the tool result go back to Claude.
+A stdio MCP proxy in front of [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp). After each click, key press or page load it looks for a visible reCAPTCHA or hCaptcha challenge, or an unticked "I'm not a robot" checkbox, also when the CAPTCHA sits in frames nested inside other sites' frames (Stripe's payment form puts its hCaptcha three frames deep). When it finds one, it screenshots it, asks the model which tiles to click, clicks them and presses VERIFY, repeating until the CAPTCHA passes. Only then does the tool result go back to Claude.
 
 - `captcha-proxy.py`: the proxy and the solve loop (screenshot, decide, `click_at`,
   VERIFY, repeat). It counts success by reCAPTCHA's own token, and re-opens a
