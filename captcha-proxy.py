@@ -91,9 +91,20 @@ def log(*a):
         pass
 
 
+def with_chrome_args(cmd):
+    """chrome-devtools-mcp's command with Chrome told not to announce automation: Puppeteer starts
+    it with navigator.webdriver = true, which CAPTCHA risk checks read as a bot, so even a right
+    answer can be refused (Stripe's hCaptcha after a solved challenge, 2026-12-13)."""
+    flag = "--disable-blink-features=AutomationControlled"
+    if any("chrome-devtools-mcp" in os.path.basename(a) for a in cmd[:3]) and \
+            not any(flag in a for a in cmd):
+        return [*cmd, f"--chromeArg={flag}"]
+    return cmd
+
+
 class Proxy:
     def __init__(self, cmd):
-        self.cmd = cmd
+        self.cmd = with_chrome_args(cmd)
         self.child = None
         self.child_lock = asyncio.Lock()
         self.child_reader = None
