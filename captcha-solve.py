@@ -79,17 +79,25 @@ in reading order:
   its own; a filtered tile without X is simply false.
 - "center": the tile's center [x, y] in screenshot pixels.
 
+If it shows ONE picture and asks to click a thing in it ("Please click on
+the item used in sports", "click the animal that can fly", "click on the
+object that is different"), that is "point": put the center [x, y] of each
+thing in the picture that answers it in "points" (usually exactly one).
+If it asks to drag something ("drag the robot to the moon", "drag the piece
+to complete the image"), that is "drag": nothing to click, only the reload.
+
 Respond with ONLY a JSON object, no other text:
-{"kind": "grid" | "checkbox" | "none" | "unreadable",
+{"kind": "grid" | "point" | "drag" | "checkbox" | "none" | "unreadable",
  "target": "X, as the challenge names it",
  "dynamic": true if it says "Click verify once there are none left",
  "tiles": [{"row": 1, "col": 1, "state": "image", "match": false, "center": [x, y]}, ...],
+ "points": [[x, y], ...] for "point", else [],
  "checkbox": [x, y] for an unticked "I'm not a robot" / "Verify you are human" box, else null,
  "verify_point": [x, y] of the VERIFY / SKIP / NEXT button, else null,
  "reload_point": [x, y] of the reload arrow ("Get a new challenge"), else null,
  "say": "one short line on what you see"}
 "kind": "none" when no CAPTCHA is visible or the checkbox is already ticked
-with no grid; "unreadable" only when you can't make out the challenge."""
+with no challenge; "unreadable" only when you can't make out the challenge."""
 
 
 class SolveError(Exception):
@@ -178,7 +186,7 @@ def ask(png_bytes):
 
 def decide(png_bytes):
     """One round: {"points", "then", "verify_point", "reload_point", "say"}.
-    then: "verify" (click the points, then VERIFY), "screenshot" (click the
+    then: "verify" (click the points, then VERIFY or NEXT), "screenshot" (click the
     points, wait for refills, look again), "done" (no CAPTCHA visible) or
     "cannot" (GLM can't read it: get a new challenge)."""
     ans = ask(png_bytes)
@@ -195,8 +203,11 @@ def decide(png_bytes):
             then = "screenshot" if pts or refilling else "verify"
         else:
             then = "verify"   # fixed grids never refill: pick, then VERIFY
+    elif kind == "point" and ans.get("points"):
+        pts, then = [p for p in ans["points"] if p], "verify"   # one picture, then NEXT / VERIFY
     elif kind == "none":
         then = "done"
+    # "drag" (no drag tool) and "unreadable" stay "cannot": the proxy reloads for another challenge.
     rnd = lambda p: [round(p[0]), round(p[1])] if p else None
     return {"points": [rnd(p) for p in pts], "then": then,
             "verify_point": rnd(ans.get("verify_point")),
